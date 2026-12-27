@@ -25,29 +25,54 @@ def compare(title: str, documented: list[str], actual: list[str]) -> None:
         raise ValueError(f"{title}与源码不一致\n" + "\n".join(diff))
 
 
+def documented_routes(doc: str) -> list[str]:
+    """读取当前 PC 和依赖表的路径，终端按所在应用补齐页面键。"""
+    current = re.sub(r"<details>.*?</details>", "", doc, flags=re.S)
+    routes = set(re.findall(r"`(rental-[\w-]+/[\w-]+)(?:\?[^`]+)?`", current))
+    for section in ("SRC-PRODUCTION", "SRC-LOGISTICS"):
+        body = current.partition(f'<a id="{section}"></a>')[2].partition('<a id="')[0]
+        intro = body.partition("| SRC |")[0]
+        prefix = re.search(r"`/applications/(rental-[\w-]+)/`", intro)
+        if not prefix:
+            raise ValueError(f"请核对 {section} 的应用路径前缀")
+        # 生产表均有入口。物流表还列出规划页面，只取引言中列出的已接入项。
+        active = set(re.findall(r"SRC-\d+", intro))
+        for number, key in re.findall(r"^\| (SRC-\d+) \| [^|]+ \| `([\w-]+)`", body, re.M):
+            if section == "SRC-PRODUCTION" or number in active:
+                routes.add(f"{prefix[1]}/{key}")
+    return sorted(routes)
+
+
 def check_menu(web: Path) -> str:
-    source = read(web / "apps/customer-console/src/pages/applications/applicationPreviewManifest.tsx")
+    directory = web / "apps/customer-console/src/pages/applications"
+    source = read(directory / "applicationPreviewManifest.tsx")
     # 只读 rental-prototype 分组，避免把后续示例应用计入租洗。
     groups = re.split(r'id:\s*"([^"]+)"\s*,\s*name:\s*"[^"]+"\s*,\s*applications:\s*\[', source)
     pairs = list(zip(groups[1::2], groups[2::2]))
     rental = [body for key, body in pairs if key == "rental-prototype"]
     if len(rental) != 1:
         raise ValueError("无法唯一定位租洗演示应用组，请复核菜单声明格式")
-    apps = re.split(r'id:\s*"[^"]+"\s*,\s*name:\s*"([^"]+)"', rental[0])
-    entries = []
-    total = 0
-    for name, body in zip(apps[1::2], apps[2::2]):
-        pages = re.findall(r'\{\s*key:\s*"[^"]+"\s*,\s*label:\s*"([^"]+)"\s*,?\s*\}', body)
+    apps = re.split(r'id:\s*"([^"]+)"\s*,\s*name:\s*"([^"]+)"', rental[0])
+    entries, routes = [], []
+    for app_id, name, body in zip(apps[1::3], apps[2::3], apps[3::3]):
+        pages = re.findall(r'\{\s*key:\s*"([^"]+)"\s*,\s*label:\s*"([^"]+)"\s*,?\s*\}', body)
         # 每个父菜单和子页面各有一个 key，无法识别的新结构必须人工核对。
         if not pages or len(re.findall(r'\bkey\s*:', body)) != len(pages) + len(re.findall(r'\bchildren\s*:', body)):
             raise ValueError(f"{name} 的菜单结构已变化，请核对页面和解析规则")
-        entries.append(f"{name} | {'、'.join(pages)}")
-        total += len(pages)
+        entries.append(f"{name} | {'、'.join(label for _, label in pages)}")
+        routes.extend(f"{app_id}/{key}" for key, _ in pages)
     doc = read(SPECS / "页面与字段覆盖清单.md").partition('<a id="DEMO-MENU"></a>')[2]
     section = doc.lstrip().partition("\n## ")[0]
     rows = [line.strip("| ") for line in section.splitlines() if line.startswith("| ")][1:]
     compare("租洗应用、页面名称或顺序", rows, entries)
-    count = f"{len(entries)} 个应用共 {total} 个演示入口"
+    compare("租洗应用与页面路径", documented_routes(doc), sorted(routes))
+    workspace = read(directory / "ApplicationWorkspacePage.tsx")
+    branch = re.search(r"if\s*\(([^()]+)\)\s*\{\s*return\s+<RentalPrototypeWorkspace\s+pageId=\{page\.key\}", workspace)
+    if not branch:
+        raise ValueError("请核对租洗工作区分支与页面键传递方式")
+    mounted = re.findall(r'application\.id\s*===\s*"([^"]+)"', branch[1])
+    compare("租洗工作区挂载的应用", sorted(apps[1::3]), sorted(mounted))
+    count = f"{len(entries)} 个应用共 {len(routes)} 个演示入口"
     if count not in section:
         raise ValueError(f"请核对演示入口总数，源码为 {count}")
     return count
