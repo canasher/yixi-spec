@@ -158,7 +158,7 @@
     "scope": "一期交付",
     "definition": "原一期15组页面，客户范围校验，统计明细可追溯；不自动增加下单/支付/签收按钮。",
     "rules": "BR-R003,BR-R027",
-    "tasks": "TASK-17,TASK-18",
+    "tasks": "TASK-02,TASK-17,TASK-18",
     "uat": "UAT-R052,UAT-R053,UAT-R054"
   },
   {
