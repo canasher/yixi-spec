@@ -6,7 +6,9 @@ import argparse
 import difflib
 import json
 import re
+import shlex
 import sys
+import xml.etree.ElementTree as ET
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,9 +28,15 @@ def compare(title: str, documented: list[str], actual: list[str]) -> None:
 
 
 def documented_routes(doc: str) -> list[str]:
-    """读取当前 PC 和依赖表的路径，终端按所在应用补齐页面键。"""
+    """按名称核对 PC、依赖及终端入口，保留名称与页面路径的对应关系。"""
     current = re.sub(r"<details>.*?</details>", "", doc, flags=re.S)
-    routes = set(re.findall(r"`(rental-[\w-]+/[\w-]+)(?:\?[^`]+)?`", current))
+    # 原功能名与菜单名相同时取原名。改名、附加页面与依赖入口用「当前菜单名」标明。
+    routes = re.findall(r"^\| SRC-\d+ \| ([^|\n]+) \| `(rental-[\w-]+/[\w-]+)`", current, re.M)
+    routes += re.findall(r"「([^」\n]+)」\s*`(rental-[\w-]+/[\w-]+)`", current)
+    known = {path for _, path in routes}
+    extra = set(re.findall(r"`(rental-[\w-]+/[\w-]+)(?:\?[^`]+)?`", current)) - known
+    if extra:
+        raise ValueError(f"页面路径缺少对应菜单名 {sorted(extra)}")
     for section in ("SRC-PRODUCTION", "SRC-LOGISTICS"):
         body = current.partition(f'<a id="{section}"></a>')[2].partition('<a id="')[0]
         intro = body.partition("| SRC |")[0]
@@ -37,10 +45,10 @@ def documented_routes(doc: str) -> list[str]:
             raise ValueError(f"请核对 {section} 的应用路径前缀")
         # 生产表均有入口。物流表还列出规划页面，只取引言中列出的已接入项。
         active = set(re.findall(r"SRC-\d+", intro))
-        for number, key in re.findall(r"^\| (SRC-\d+) \| [^|]+ \| `([\w-]+)`", body, re.M):
+        for number, label, key in re.findall(r"^\| (SRC-\d+) \| ([^|\n]+) \| `([\w-]+)`", body, re.M):
             if section == "SRC-PRODUCTION" or number in active:
-                routes.add(f"{prefix[1]}/{key}")
-    return sorted(routes)
+                routes.append((label, f"{prefix[1]}/{key}"))
+    return sorted(f"{path} | {label}" for label, path in routes)
 
 
 def check_menu(web: Path) -> str:
@@ -60,12 +68,12 @@ def check_menu(web: Path) -> str:
         if not pages or len(re.findall(r'\bkey\s*:', body)) != len(pages) + len(re.findall(r'\bchildren\s*:', body)):
             raise ValueError(f"{name} 的菜单结构已变化，请核对页面和解析规则")
         entries.append(f"{name} | {'、'.join(label for _, label in pages)}")
-        routes.extend(f"{app_id}/{key}" for key, _ in pages)
+        routes.extend(f"{app_id}/{key} | {label}" for key, label in pages)
     doc = read(SPECS / "页面与字段覆盖清单.md").partition('<a id="DEMO-MENU"></a>')[2]
     section = doc.lstrip().partition("\n## ")[0]
     rows = [line.strip("| ") for line in section.splitlines() if line.startswith("| ")][1:]
     compare("租洗应用、页面名称或顺序", rows, entries)
-    compare("租洗应用与页面路径", documented_routes(doc), sorted(routes))
+    compare("租洗页面路径与菜单名称", documented_routes(doc), sorted(routes))
     workspace = read(directory / "ApplicationWorkspacePage.tsx")
     branch = re.search(r"if\s*\(([^()]+)\)\s*\{\s*return\s+<RentalPrototypeWorkspace\s+pageId=\{page\.key\}", workspace)
     if not branch:
@@ -111,30 +119,102 @@ def check_open(saas: Path) -> str:
     return "、".join(actual)
 
 
+def check_backend_commands(saas: Path, checks: str) -> None:
+    """只读核对后端手册列出的最低命令及 -pl 引用的模块。"""
+    design = read(saas / "docs/software-design.md")
+    section = design.partition("## 11. 测试与验证")[2].partition("\n## ")[0]
+    commands = re.findall(r"^(?:mvn .+|git diff --check)$", section, re.M)
+    row = next((line for line in checks.splitlines() if "`mvn " in line), "")
+    compare("后端 mvn 与差异检查命令", re.findall(r"`(mvn [^`]+|git diff --check)`", row), commands)
+    pom = ET.fromstring(read(saas / "pom.xml"))
+    modules = {node.text for node in pom.findall("./{*}modules/{*}module")}
+    for module in re.findall(r"-pl\s+([\w/-]+)", row):
+        if module not in modules or not (saas / module / "pom.xml").is_file():
+            raise ValueError(f"后端验证命令引用的模块不存在 {module}")
+
+
+def check_web_commands(web: Path, checks: str) -> None:
+    """识别已核对的脚本形式。定义发生变化时只提示复核，绝不执行脚本。"""
+    def scripts(folder: str) -> dict:
+        package = json.loads(read(web / folder / "package.json"))
+        if not isinstance(package, dict) or not isinstance(package.get("scripts"), dict):
+            raise ValueError(f"请核对 {folder}/package.json 的 scripts")
+        return package["scripts"]
+
+    root = scripts(".")
+    commands = set(re.findall(r"`pnpm ([\w:-]+)`", checks))
+    missing = {"check", "generate:api", "smoke"} - commands
+    unknown = {name for name in commands if not root.get(name)}
+    if missing or unknown:
+        raise ValueError(f"前端验证清单缺少 {sorted(missing)}，根脚本未定义 {sorted(unknown)}")
+    steps = {
+        "check:architecture": "node scripts/check-architecture.mjs",
+        "check:format": "prettier --check",
+        "typecheck": "turbo typecheck",
+        "lint": "turbo lint",
+        "test": "turbo test",
+    }
+    chain = root["check"]
+    if not isinstance(chain, str) or set(re.split(r"\s*&&\s*", chain)) != {f"pnpm {name}" for name in steps}:
+        raise ValueError("请核对 pnpm check 的架构、格式、类型、Lint 和单测步骤")
+    for name, command in steps.items():
+        script = root.get(name)
+        parts = [shlex.split(part) for part in script.split("&&")] if isinstance(script, str) else []
+        expected = command.split()
+        if not any(args[:len(expected)] == expected for args in parts):
+            raise ValueError(f"请核对 pnpm check 中的 {name} 脚本")
+    smoke = {
+        ".": "turbo smoke",
+        "apps/platform-admin": "playwright test --grep @smoke",
+        "apps/customer-console": "playwright test --config playwright.config.ts",
+        "apps/mobile": 'echo "mobile smoke pending"',
+    }
+    for directory, expected in smoke.items():
+        if scripts(directory).get("smoke") != expected:
+            raise ValueError(f"请核对 {directory} 的 smoke 范围和验收说明")
+    generate = scripts("packages/api-client").get("generate")
+    if root.get("generate:api") != "pnpm --filter @frontend/api-client generate" or not isinstance(generate, str):
+        raise ValueError("请核对 pnpm generate:api 与客户端生成入口")
+    args = shlex.split(generate)
+    if args[:7] != ["cd", "../..", "&&", "openapi-generator-cli", "generate", "-g", "typescript-fetch"]:
+        raise ValueError("请核对 generate 使用的生成器与目标语言")
+    for flag, path in (("-i", "openapi.json"), ("-o", "src/generated")):
+        values = [value for key, value in zip(args, args[1:]) if key == flag]
+        if values != [f"./packages/api-client/{path}"]:
+            raise ValueError(f"请核对 generate 使用的 {flag} {path}")
+
+
 def check_engineering(web: Path, saas: Path) -> str:
     """按文档链接检查所选工作区，避免旧示例继续指向已移除的文件。"""
     rules = read(ROOT / "全局规范/系统边界与共用约定.md")
     section = rules.partition('id="ENGINEERING-RULES"')[2].partition('id="BACKEND-BOUNDARY"')[0]
-    checks = read(ROOT / "大模型研发流程/开发与验证门禁.md").partition('id="CODE-CHECKS"')[2]
-    targets = re.findall(r'https://github\.com/canasher/(yixi-web|yixi-saas)/blob/[0-9a-f]{40}/([^#)\s]+)',
-                         section + checks)
+    checks = read(ROOT / "大模型研发流程/开发与验证门禁.md").partition('<a id="CODE-CHECKS"></a>')[2]
+    checks = checks.lstrip().partition("\n## ")[0]
+    targets = set(re.findall(r'https://github\.com/canasher/(yixi-web|yixi-saas)/blob/[0-9a-f]{40}/([^#)\s]+)',
+                             section + checks))
     repos = {"yixi-web": web, "yixi-saas": saas}
     if any((repo, "AGENTS.md") not in targets for repo in repos):
         raise ValueError("前后端编码规范须分别链接到已核对提交的 AGENTS.md")
-    for repo, path in targets:
+    for repo, path in sorted(targets):
         if Path(path).is_absolute() or ".." in Path(path).parts or not (repos[repo] / path).is_file():
             raise ValueError(f"本地工程入口无效 {repo}/{path}")
 
-    examples = re.findall(r'\]\((apps/[^)\s]+\.tsx)\)', read(web / "AGENTS.md"))
+    # 按目标仓开工段落反查规范入口，防止旧文件仍在、必读路径已经改变。
+    web_rules = read(web / "AGENTS.md")
+    backend = read(saas / "AGENTS.md").partition("## 开始工作前")[2]
+    for repo, source in (("yixi-web", web_rules), ("yixi-saas", backend)):
+        intro = source.partition("\n## ")[0]
+        required = set(re.findall(r"`(docs/[\w./-]+\.md)`", intro))
+        missing = sorted(path for path in required if (repo, path) not in targets)
+        if not required or missing:
+            raise ValueError(f"请复核 {repo}/AGENTS.md 的开工必读路径和规范入口 {missing}")
+    examples = re.findall(r'\]\((apps/[^)\s]+\.tsx)\)', web_rules)
     for path in examples:
         if ".." in Path(path).parts or not (web / path).is_file():
             raise ValueError(f"前端参考组件不存在 {path}")
-    commands = set(re.findall(r"`pnpm ([\w:-]+)`", checks))
-    scripts = json.loads(read(web / "package.json")).get("scripts", {})
-    missing = sorted(name for name in commands if not scripts.get(name))
-    if not commands or missing:
-        raise ValueError(f"请核对前端验证命令和根脚本 {missing}")
-    return f"{len(targets)} 个工程入口、{len(examples)} 个组件示例、{len(commands)} 个根脚本"
+    check_web_commands(web, checks)
+    check_backend_commands(saas, checks)
+    return f"{len(targets)} 个工程入口、{len(examples)} 个组件示例、前端脚本和后端验证命令"
 
 
 def main() -> int:
@@ -152,7 +232,7 @@ def main() -> int:
     for check, paths in items:
         try:
             print("一致", check(*paths))
-        except (OSError, ValueError) as error:
+        except (OSError, ValueError, ET.ParseError) as error:
             print("需复核", error, file=sys.stderr)
             failed = True
     return int(failed)

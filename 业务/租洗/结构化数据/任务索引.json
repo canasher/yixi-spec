@@ -219,7 +219,7 @@
     "id": "TASK-18",
     "title": "四端页面与文件导出接线",
     "deps": "TASK-02,TASK-03",
-    "fr": "FR-R018,FR-R021",
+    "fr": "FR-R001,FR-R018,FR-R021",
     "br": "BR-R003,BR-R031",
     "uat": "UAT-R052,UAT-R054,UAT-R062,UAT-R063",
     "deliver": "按03§12～14逐批接正式页面/manifest及六类交互；按替换后的业务契约更新OpenAPI/Client/domain，退役测试调用；将订单附件、恢复Job和导出Provider业务适配接入正式对象，复用平台端口及列偏好/凭据机制。",

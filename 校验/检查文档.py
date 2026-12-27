@@ -200,6 +200,14 @@ def check_relations(registries: dict, features: list[dict]) -> None:
             for field, target in mapping.items():
                 missing = identifier_refs(entry[field], target) - ids[target]
                 assert not missing, f"{entry['id']}/{field}引用不存在：{missing}"
+    # TASK-00/01/21 等用“全部”或“全部一期”表示汇总范围，其余明列的关联必须双向可查。
+    tasks = [task for task in registries['TASK-'] if task['fr'] not in ('全部', '全部一期')]
+    task_ids = {task['id'] for task in tasks}
+    forward = {(fr['id'], t) for fr in registries['FR-R']
+               for t in identifier_refs(fr['tasks'], 'TASK-') & task_ids}
+    reverse = {(f, task['id']) for task in tasks for f in identifier_refs(task['fr'], 'FR-R')}
+    assert forward == reverse, (f"需求与任务关联不对称：任务侧缺 {sorted(forward - reverse)}，"
+                                f"需求侧缺 {sorted(reverse - forward)}")
     for feature in features:
         for field, prefix in (('requirement', 'FR-R'), ('rules', 'BR-R'), ('tasks', 'TASK-'), ('uat', 'UAT-R')):
             refs = identifier_refs(feature[field], prefix)
