@@ -1,0 +1,36 @@
+name: Yixi Spec
+
+on:
+  pull_request:
+  merge_group:
+  push:
+    branches: [main, codex/rental-ui-semantic-fields-20261129]
+
+permissions:
+  contents: read
+
+jobs:
+  yixi-spec-verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: 检查本次变更
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha || github.event.merge_group.base_sha || github.event.before }}
+        run: |
+          if [[ "$BASE_SHA" == 0000000000000000000000000000000000000000 ]]; then
+            BASE_SHA=$(git hash-object -t tree /dev/null)
+          fi
+          git diff --check "$BASE_SHA" HEAD
+      - name: 检查规范、追踪关系与菜单声明
+        run: |
+          python3 -I -B 校验/检查文档.py
+          python3 -I -B 校验/核对实现.py --only spec
+      - name: 校验执行记录模板并运行正反例
+        run: |
+          python3 -I -B 校验/检查执行记录.py 大模型研发流程/模板/任务执行记录.json
+          python3 -I -B 校验/检查执行记录.py --self-test

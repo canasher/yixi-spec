@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""只读核对本地三仓的工程入口、菜单、迁移与机器接口声明。无需启动应用。"""
+"""只读核对工程入口、菜单、迁移与机器接口声明。默认需要本地三仓，不启动应用。"""
 from __future__ import annotations
 
 import argparse
@@ -51,6 +51,36 @@ def documented_routes(doc: str) -> list[str]:
     return sorted(f"{path} | {label}" for label, path in routes)
 
 
+def documented_menu() -> tuple[list[str], list[str]]:
+    """规范仓可独立比对各应用的页面集合；实际菜单顺序与页面键另查前端。"""
+    doc = read(SPECS / "页面与字段覆盖清单.md").partition('<a id="DEMO-MENU"></a>')[2]
+    section = doc.lstrip().partition("\n## ")[0]
+    rows = [line.strip("| ") for line in section.splitlines() if line.startswith("| ")][1:]
+    menus = {}
+    for row in rows:
+        name, _, labels = row.partition(" | ")
+        pages = labels.split("、")
+        if not name or name in menus or not all(pages) or len(set(pages)) != len(pages):
+            raise ValueError(f"请核对演示应用和页面名称 {row}")
+        menus[name] = sorted(pages)
+
+    routes = documented_routes(doc)
+    grouped = {}
+    paths = set()
+    for route in routes:
+        path, _, label = route.partition(" | ")
+        if path in paths:
+            raise ValueError(f"演示页面路径重复 {path}")
+        paths.add(path)
+        grouped.setdefault(path.split("/")[0], []).append(label)
+    if not rows or sorted(menus.values()) != sorted(sorted(pages) for pages in grouped.values()):
+        raise ValueError("演示菜单与路径表中的页面名称或应用分组不一致")
+    counts = re.findall(r"(\d+) 个应用共 (\d+) 个演示入口", section)
+    if counts != [(str(len(rows)), str(len(routes)))]:
+        raise ValueError(f"请核对演示入口总数，表内为 {len(rows)} 个应用共 {len(routes)} 个演示入口")
+    return rows, routes
+
+
 def check_menu(web: Path) -> str:
     directory = web / "apps/customer-console/src/pages/applications"
     source = read(directory / "applicationPreviewManifest.tsx")
@@ -69,21 +99,16 @@ def check_menu(web: Path) -> str:
             raise ValueError(f"{name} 的菜单结构已变化，请核对页面和解析规则")
         entries.append(f"{name} | {'、'.join(label for _, label in pages)}")
         routes.extend(f"{app_id}/{key} | {label}" for key, label in pages)
-    doc = read(SPECS / "页面与字段覆盖清单.md").partition('<a id="DEMO-MENU"></a>')[2]
-    section = doc.lstrip().partition("\n## ")[0]
-    rows = [line.strip("| ") for line in section.splitlines() if line.startswith("| ")][1:]
+    rows, documented = documented_menu()
     compare("租洗应用、页面名称或顺序", rows, entries)
-    compare("租洗页面路径与菜单名称", documented_routes(doc), sorted(routes))
+    compare("租洗页面路径与菜单名称", documented, sorted(routes))
     workspace = read(directory / "ApplicationWorkspacePage.tsx")
     branch = re.search(r"if\s*\(([^()]+)\)\s*\{\s*return\s+<RentalPrototypeWorkspace\s+pageId=\{page\.key\}", workspace)
     if not branch:
         raise ValueError("请核对租洗工作区分支与页面键传递方式")
     mounted = re.findall(r'application\.id\s*===\s*"([^"]+)"', branch[1])
     compare("租洗工作区挂载的应用", sorted(apps[1::3]), sorted(mounted))
-    count = f"{len(entries)} 个应用共 {len(routes)} 个演示入口"
-    if count not in section:
-        raise ValueError(f"请核对演示入口总数，源码为 {count}")
-    return count
+    return f"{len(entries)} 个应用共 {len(routes)} 个演示入口"
 
 
 def check_versions(saas: Path) -> str:
@@ -184,51 +209,80 @@ def check_web_commands(web: Path, checks: str) -> None:
             raise ValueError(f"请核对 generate 使用的 {flag} {path}")
 
 
-def check_engineering(web: Path, saas: Path) -> str:
-    """按文档链接检查所选工作区，避免旧示例继续指向已移除的文件。"""
+def engineering_docs(scope: str) -> tuple[set[str], str]:
+    """只读规范内的工程链接和命令，不推断链接指向的私有文件是否存在。"""
     rules = read(ROOT / "全局规范/系统边界与共用约定.md")
     section = rules.partition('id="ENGINEERING-RULES"')[2].partition('id="BACKEND-BOUNDARY"')[0]
     checks = read(ROOT / "大模型研发流程/开发与验证门禁.md").partition('<a id="CODE-CHECKS"></a>')[2]
     checks = checks.lstrip().partition("\n## ")[0]
-    targets = set(re.findall(r'https://github\.com/canasher/(yixi-web|yixi-saas)/blob/[0-9a-f]{40}/([^#)\s]+)',
-                             section + checks))
-    repos = {"yixi-web": web, "yixi-saas": saas}
-    if any((repo, "AGENTS.md") not in targets for repo in repos):
-        raise ValueError("前后端编码规范须分别链接到已核对提交的 AGENTS.md")
-    for repo, path in sorted(targets):
-        if Path(path).is_absolute() or ".." in Path(path).parts or not (repos[repo] / path).is_file():
+    if not checks:
+        raise ValueError("缺少 CODE-CHECKS 验证清单")
+    link = rf"\]\(https://github\.com/canasher/yixi-{scope}/blob/([^/)\s]+)/([^#)\s]+)(?:#[^)\s]+)?\)"
+    if not any(path == "AGENTS.md" for _, path in re.findall(link, section)):
+        raise ValueError(f"编码规范须链接到 yixi-{scope} 的 AGENTS.md")
+    targets = set()
+    for sha, path in re.findall(link, section + checks):
+        if not re.fullmatch(r"[0-9a-f]{40}", sha) or Path(path).is_absolute() or ".." in Path(path).parts:
+            raise ValueError(f"请核对 yixi-{scope} 工程链接的固定提交和相对路径 {sha}/{path}")
+        targets.add(path)
+    return targets, checks
+
+
+def check_spec() -> str:
+    rows, routes = documented_menu()
+    links = sum(len(engineering_docs(scope)[0]) for scope in ("web", "saas"))
+    return f"规范内 {len(rows)} 个应用、{len(routes)} 个演示入口、{links} 个工程链接（未核对源码）"
+
+
+def check_engineering(scope: str, root: Path) -> str:
+    """按目标仓开工段落反查规范入口，并验证本地文件和脚本声明。"""
+    targets, checks = engineering_docs(scope)
+    repo = f"yixi-{scope}"
+    for path in sorted(targets):
+        if not (root / path).is_file():
             raise ValueError(f"本地工程入口无效 {repo}/{path}")
 
-    # 按目标仓开工段落反查规范入口，防止旧文件仍在、必读路径已经改变。
-    web_rules = read(web / "AGENTS.md")
-    backend = read(saas / "AGENTS.md").partition("## 开始工作前")[2]
-    for repo, source in (("yixi-web", web_rules), ("yixi-saas", backend)):
-        intro = source.partition("\n## ")[0]
-        required = set(re.findall(r"`(docs/[\w./-]+\.md)`", intro))
-        missing = sorted(path for path in required if (repo, path) not in targets)
-        if not required or missing:
-            raise ValueError(f"请复核 {repo}/AGENTS.md 的开工必读路径和规范入口 {missing}")
-    examples = re.findall(r'\]\((apps/[^)\s]+\.tsx)\)', web_rules)
+    agents = read(root / "AGENTS.md")
+    start = agents if scope == "web" else agents.partition("## 开始工作前")[2]
+    intro = start.partition("\n## ")[0]
+    required = set(re.findall(r"`(docs/[\w./-]+\.md)`", intro))
+    if not required or required - targets:
+        raise ValueError(f"请复核 {repo}/AGENTS.md 的开工必读路径和规范入口 {sorted(required - targets)}")
+    spec = re.search(r"(?<![a-zA-Z0-9_.-])canasher/yixi-spec(?![a-zA-Z0-9_.-])", intro)
+    commands = re.findall(r"核对实现\.py[ \t]+([^`\n]+)", intro)
+    if not spec or not any(re.findall(r"(?:^|\s)--only\s+(\S+)", cmd) == [scope] for cmd in commands):
+        raise ValueError(f"{repo}/AGENTS.md 开工段需注明 canasher/yixi-spec 和核对实现.py --only {scope}")
+    summary = f"{repo} 的 {len(targets)} 个工程入口"
+    if scope == "saas":
+        check_backend_commands(root, checks)
+        return f"{summary}、后端验证命令"
+    examples = re.findall(r'\]\((apps/[^)\s]+\.tsx)\)', agents)
     for path in examples:
-        if ".." in Path(path).parts or not (web / path).is_file():
+        if ".." in Path(path).parts or not (root / path).is_file():
             raise ValueError(f"前端参考组件不存在 {path}")
-    check_web_commands(web, checks)
-    check_backend_commands(saas, checks)
-    return f"{len(targets)} 个工程入口、{len(examples)} 个组件示例、前端脚本和后端验证命令"
+    check_web_commands(root, checks)
+    return f"{summary}、{len(examples)} 个组件示例、前端脚本"
 
 
 def main() -> int:
-    parser = argparse.ArgumentParser(description=__doc__)
+    parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
+    parser.add_argument("--only", choices=("spec", "web", "saas"), action="append",
+                        help="spec 只查规范内部一致性，web 或 saas 分别核对规范与指定源码仓")
     parser.add_argument("--web", type=Path, default=ROOT.parent / "yixi-web")
     parser.add_argument("--saas", type=Path, default=ROOT.parent / "yixi-saas")
     args = parser.parse_args()
+    if args.only and len(args.only) > 1:
+        parser.error("--only 只能指定一次。核对三仓时省略该参数")
+    scope = args.only[0] if args.only else None
     failed = False
-    items = (
-        (check_engineering, (args.web, args.saas)),
-        (check_menu, (args.web,)),
-        (check_versions, (args.saas,)),
-        (check_open, (args.saas,)),
-    )
+    items = []
+    if scope == "spec":
+        items.append((check_spec, ()))
+    if scope in (None, "web"):
+        items.extend(((check_engineering, ("web", args.web)), (check_menu, (args.web,))))
+    if scope in (None, "saas"):
+        items.extend(((check_engineering, ("saas", args.saas)),
+                      (check_versions, (args.saas,)), (check_open, (args.saas,))))
     for check, paths in items:
         try:
             print("一致", check(*paths))

@@ -221,6 +221,7 @@ def self_test() -> None:
 
     case("模板仅结构有效", template, "lint", True)
     case("模板不能开工", template, "start", False)
+    case("模板不能验证", template, "verify", False)
     case("合成开工记录", base, "start", True)
     case("合成验证记录", base, "verify", True)
     mutations = [

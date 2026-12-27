@@ -337,6 +337,8 @@ def main() -> None:
         raise ValueError('请勿使用python -O；优化模式会跳过assert检查')
     files = [p for p in ROOT.rglob('*') if p.is_file() and '.git' not in p.relative_to(ROOT).parts]
     for path in files:
+        if path.relative_to(ROOT).as_posix() == '.github/workflows/yixi-spec.yml':
+            continue
         for part in path.relative_to(ROOT).parts:
             if part in ('README.md', 'AGENTS.md', '.gitattributes'):
                 continue
