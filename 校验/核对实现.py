@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
-"""只读比对本地三仓的菜单、迁移文件与机器接口声明。无需启动应用。"""
+"""只读核对本地三仓的工程入口、菜单、迁移与机器接口声明。无需启动应用。"""
 from __future__ import annotations
 
 import argparse
 import difflib
+import json
 import re
 import sys
 from pathlib import Path
@@ -85,15 +86,47 @@ def check_open(saas: Path) -> str:
     return "、".join(actual)
 
 
+def check_engineering(web: Path, saas: Path) -> str:
+    """按文档链接检查所选工作区，避免旧示例继续指向已移除的文件。"""
+    rules = read(ROOT / "全局规范/系统边界与共用约定.md")
+    section = rules.partition('id="ENGINEERING-RULES"')[2].partition('id="BACKEND-BOUNDARY"')[0]
+    checks = read(ROOT / "大模型研发流程/开发与验证门禁.md").partition('id="CODE-CHECKS"')[2]
+    targets = re.findall(r'https://github\.com/canasher/(yixi-web|yixi-saas)/blob/[0-9a-f]{40}/([^#)\s]+)',
+                         section + checks)
+    repos = {"yixi-web": web, "yixi-saas": saas}
+    if any((repo, "AGENTS.md") not in targets for repo in repos):
+        raise ValueError("前后端编码规范须分别链接到已核对提交的 AGENTS.md")
+    for repo, path in targets:
+        if Path(path).is_absolute() or ".." in Path(path).parts or not (repos[repo] / path).is_file():
+            raise ValueError(f"本地工程入口无效 {repo}/{path}")
+
+    examples = re.findall(r'\]\((apps/[^)\s]+\.tsx)\)', read(web / "AGENTS.md"))
+    for path in examples:
+        if ".." in Path(path).parts or not (web / path).is_file():
+            raise ValueError(f"前端参考组件不存在 {path}")
+    commands = set(re.findall(r"`pnpm ([\w:-]+)`", checks))
+    scripts = json.loads(read(web / "package.json")).get("scripts", {})
+    missing = sorted(name for name in commands if not scripts.get(name))
+    if not commands or missing:
+        raise ValueError(f"请核对前端验证命令和根脚本 {missing}")
+    return f"{len(targets)} 个工程入口、{len(examples)} 个组件示例、{len(commands)} 个根脚本"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--web", type=Path, default=ROOT.parent / "yixi-web")
     parser.add_argument("--saas", type=Path, default=ROOT.parent / "yixi-saas")
     args = parser.parse_args()
     failed = False
-    for check, path in ((check_menu, args.web), (check_versions, args.saas), (check_open, args.saas)):
+    items = (
+        (check_engineering, (args.web, args.saas)),
+        (check_menu, (args.web,)),
+        (check_versions, (args.saas,)),
+        (check_open, (args.saas,)),
+    )
+    for check, paths in items:
         try:
-            print("一致", check(path))
+            print("一致", check(*paths))
         except (OSError, ValueError) as error:
             print("需复核", error, file=sys.stderr)
             failed = True
