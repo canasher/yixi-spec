@@ -135,6 +135,8 @@ def check_versions(saas: Path) -> str:
 
 def check_open(saas: Path) -> str:
     source = read(saas / "modules/open/src/main/java/com/yixi/module/open/controller/OpenAccessController.java")
+    # 保留字符串（含 URL），避免把注释掉的接口当成有效映射。
+    source = re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', r'\1', source, flags=re.S)
     mappings = re.findall(r'@(\w+)Mapping\(\s*"([^"]+)"\s*\)', source)
     if len(mappings) != len(re.findall(r'@\w+Mapping\b', source)) or "@RequestMapping" in source:
         raise ValueError("OpenAccessController 映射形式有变，请人工核对")
@@ -234,6 +236,24 @@ def check_spec() -> str:
     return f"规范内 {len(rows)} 个应用、{len(routes)} 个演示入口、{links} 个工程链接（未核对源码）"
 
 
+def check_agents(scope: str, agents: str, targets: set[str]) -> None:
+    """两仓开工清单要和规范表双向一致，示例命令从代码仓根目录执行。"""
+    repo = f"yixi-{scope}"
+    start = agents if scope == "web" else agents.partition("## 开始工作前")[2]
+    intro = start.partition("\n## ")[0]
+    required = {path + "README.md" if path.endswith("/") else path
+                for path in re.findall(r"`(docs/[\w./-]+(?:\.md|/))`", intro)}
+    expected = {path for path in targets if path.startswith("docs/")}
+    if not required or required != expected:
+        raise ValueError(f"请复核 {repo}/AGENTS.md 的开工必读路径和规范入口 {sorted(required ^ expected)}")
+    fields = set(re.findall(r"`([^`\n]+)`", intro))
+    command = f"python3 -I -B ../yixi-spec/校验/核对实现.py --only {scope} --{scope} ."
+    missing = {"canasher/yixi-spec", "AGENTS.md", "大模型研发流程/开发与验证门禁.md",
+               ".github/workflows/yixi-spec.yml", "yixi-spec-verify", command} - fields
+    if missing:
+        raise ValueError(f"{repo}/AGENTS.md 开工段缺少规范入口或核对命令 {sorted(missing)}")
+
+
 def check_engineering(scope: str, root: Path) -> str:
     """按目标仓开工段落反查规范入口，并验证本地文件和脚本声明。"""
     targets, checks = engineering_docs(scope)
@@ -241,17 +261,10 @@ def check_engineering(scope: str, root: Path) -> str:
     for path in sorted(targets):
         if not (root / path).is_file():
             raise ValueError(f"本地工程入口无效 {repo}/{path}")
-
     agents = read(root / "AGENTS.md")
-    start = agents if scope == "web" else agents.partition("## 开始工作前")[2]
-    intro = start.partition("\n## ")[0]
-    required = set(re.findall(r"`(docs/[\w./-]+\.md)`", intro))
-    if not required or required - targets:
-        raise ValueError(f"请复核 {repo}/AGENTS.md 的开工必读路径和规范入口 {sorted(required - targets)}")
-    spec = re.search(r"(?<![a-zA-Z0-9_.-])canasher/yixi-spec(?![a-zA-Z0-9_.-])", intro)
-    commands = re.findall(r"核对实现\.py[ \t]+([^`\n]+)", intro)
-    if not spec or not any(re.findall(r"(?:^|\s)--only\s+(\S+)", cmd) == [scope] for cmd in commands):
-        raise ValueError(f"{repo}/AGENTS.md 开工段需注明 canasher/yixi-spec 和核对实现.py --only {scope}")
+    check_agents(scope, agents, targets)
+    if not re.search(r"`AGENTS\.md`|\[AGENTS\.md\]\(AGENTS\.md\)", read(root / "CLAUDE.md")):
+        raise ValueError(f"{repo}/CLAUDE.md 应指向根目录 AGENTS.md")
     summary = f"{repo} 的 {len(targets)} 个工程入口"
     if scope == "saas":
         check_backend_commands(root, checks)
