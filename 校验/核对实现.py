@@ -7,6 +7,7 @@ import difflib
 import json
 import re
 import shlex
+import subprocess
 import sys
 import xml.etree.ElementTree as ET
 from pathlib import Path
@@ -109,6 +110,62 @@ def check_menu(web: Path) -> str:
     mounted = re.findall(r'application\.id\s*===\s*"([^"]+)"', branch[1])
     compare("租洗工作区挂载的应用", sorted(apps[1::3]), sorted(mounted))
     return f"{len(entries)} 个应用共 {len(routes)} 个演示入口"
+
+
+def check_formal_menu(web: Path) -> str:
+    """正式主线核对客户中台的真实菜单与路由，拒绝把演示组件带入正式入口。"""
+    src = web / "apps/customer-console/src"
+    for name in ("pages/laundry/demo", "pages/applications/applicationPreviewManifest.tsx",
+                 "pages/applications/ApplicationWorkspacePage.tsx"):
+        if (src / name).exists():
+            raise ValueError(f"正式前端发现演示目录或工作区 {name}，请复核候选分支及替换范围")
+
+    def source(name: str) -> str:
+        raw = read(src / name)
+        return re.sub(r'("(?:\\.|[^"\\])*")|//[^\n]*|/\*.*?\*/', r'\1', raw, flags=re.S)
+
+    manifest = source("app/customerConsoleMenuManifest.tsx")
+    router = source("app/router.tsx")
+    boundary = source("auth/CompanyPermissionBoundary.tsx")
+    catalog = source("pages/applications/ApplicationsPage.tsx")
+    if any(tag in router + catalog for tag in ("RentalPrototypeWorkspace", "rental-prototype",
+                                              "applicationPreviewManifest", "laundry/demo")):
+        raise ValueError("正式应用目录或路由仍引用演示入口")
+    if not re.search(r"queryFn:\s*\(\)\s*=>\s*companyApi\.listApplications\(\)", catalog):
+        raise ValueError("正式应用目录未识别到企业应用查询")
+    if not re.search(r"<RequireCompanySession>\s*<CompanyPermissionBoundary>\s*"
+                     r"<CustomerConsoleLayout\s*/>\s*</CompanyPermissionBoundary>\s*</RequireCompanySession>", router):
+        raise ValueError("客户中台缺少会话与企业权限边界")
+    if not re.search(r"if\s*\(!item\s*\|\|\s*!isCustomerConsoleMenuItemAllowed\(item,\s*menu,\s*grantedCodeSet\)"
+                     r"\)\s*\{\s*return\s+<Result\s+status=\"403\"", boundary):
+        raise ValueError("未识别到未授权菜单项的拒绝逻辑")
+    body = manifest.partition("export const customerConsoleMenuManifest:")[2].partition("];")[0]
+    menus = re.findall(r'\{\s*key:\s*"(\w+)",\s*label:\s*"[^"]+",\s*routePath:\s*"/([^"]+)",\s*'
+                       r'serverMenuResourceCode:\s*"([^"]+)",\s*requiredPermission:\s*([\w.]+),?\s*\}', body)
+    routes = re.findall(r'path:\s*"([^"]+)",\s*element:\s*\(\s*<RequireCustomerMenuItem\s+menuKey="(\w+)">\s*'
+                        r'<(\w+)\s*/>\s*</RequireCustomerMenuItem>\s*\)', router)
+    if len(menus) != len(re.findall(r"\broutePath\s*:", body)) or len(menus) != 7:
+        raise ValueError("请核对正式菜单数量、声明格式及审批范围")
+    if len(routes) != len(re.findall(r"<RequireCustomerMenuItem\b", router)):
+        raise ValueError("请核对正式路由和页面授权写法")
+    if any(len({row[i] for row in menus}) != len(menus) for i in (0, 1, 2)):
+        raise ValueError("正式菜单键、路径或资源编码重复")
+    for key, _, code, perm in menus:
+        resource = code.rsplit(".", 1)[-1]
+        role = "role" if resource == "role_member" else resource
+        expected = "null" if key == "home" else f"COMPANY_PERMISSION_CODES.{role}.view"
+        if not code.startswith("company.console.") or perm != expected:
+            raise ValueError(f"正式菜单 {key} 未绑定对应查看权限")
+    if ("applications", "applications", "company.console.application",
+            "COMPANY_PERMISSION_CODES.application.view") not in menus:
+        raise ValueError("正式应用目录缺少菜单和功能权限映射")
+    if ("applications", "applications", "ApplicationsPage") not in routes:
+        raise ValueError("正式应用目录未挂载对应页面")
+    compare("正式菜单与路由", sorted(f"{path} | {key}" for key, path, _, _ in menus),
+            sorted(f"{path} | {key}" for path, key, _ in routes))
+    compare("正式路径总表", sorted(["/login", "/", "*", "*"] + [path for _, path, _, _ in menus]),
+            sorted(re.findall(r'\bpath:\s*"([^"]+)"', router)))
+    return f"客户中台 {len(menus)} 个正式入口及应用目录，未检查演示界面"
 
 
 def check_versions(saas: Path) -> str:
@@ -236,7 +293,7 @@ def check_spec() -> str:
     return f"规范内 {len(rows)} 个应用、{len(routes)} 个演示入口、{links} 个工程链接（未核对源码）"
 
 
-def check_agents(scope: str, agents: str, targets: set[str]) -> None:
+def check_agents(scope: str, agents: str, targets: set[str], profile: str = "demo") -> None:
     """两仓开工清单要和规范表双向一致，示例命令从代码仓根目录执行。"""
     repo = f"yixi-{scope}"
     start = agents if scope == "web" else agents.partition("## 开始工作前")[2]
@@ -248,13 +305,15 @@ def check_agents(scope: str, agents: str, targets: set[str]) -> None:
         raise ValueError(f"请复核 {repo}/AGENTS.md 的开工必读路径和规范入口 {sorted(required ^ expected)}")
     fields = set(re.findall(r"`([^`\n]+)`", intro))
     command = f"python3 -I -B ../yixi-spec/校验/核对实现.py --only {scope} --{scope} ."
+    if scope == "web" and profile == "formal":
+        command += " --web-profile formal"
     missing = {"canasher/yixi-spec", "AGENTS.md", "大模型研发流程/开发与验证门禁.md",
                ".github/workflows/yixi-spec.yml", "yixi-spec-verify", command} - fields
     if missing:
         raise ValueError(f"{repo}/AGENTS.md 开工段缺少规范入口或核对命令 {sorted(missing)}")
 
 
-def check_engineering(scope: str, root: Path) -> str:
+def check_engineering(scope: str, root: Path, profile: str = "demo") -> str:
     """按目标仓开工段落反查规范入口，并验证本地文件和脚本声明。"""
     targets, checks = engineering_docs(scope)
     repo = f"yixi-{scope}"
@@ -262,7 +321,7 @@ def check_engineering(scope: str, root: Path) -> str:
         if not (root / path).is_file():
             raise ValueError(f"本地工程入口无效 {repo}/{path}")
     agents = read(root / "AGENTS.md")
-    check_agents(scope, agents, targets)
+    check_agents(scope, agents, targets, profile)
     if not re.search(r"`AGENTS\.md`|\[AGENTS\.md\]\(AGENTS\.md\)", read(root / "CLAUDE.md")):
         raise ValueError(f"{repo}/CLAUDE.md 应指向根目录 AGENTS.md")
     summary = f"{repo} 的 {len(targets)} 个工程入口"
@@ -277,29 +336,53 @@ def check_engineering(scope: str, root: Path) -> str:
     return f"{summary}、{len(examples)} 个组件示例、前端脚本"
 
 
+def check_pin(repo: Path) -> str:
+    """核本版两个标准工作流的引用与实际检出。结构变化需重新评审。"""
+    sha = subprocess.check_output(["git", "-C", str(ROOT), "rev-parse", "--verify", "HEAD"],
+                                  text=True).strip()
+    text = read(repo / ".github/workflows/yixi-spec.yml")
+    pins = re.findall(r"^ +repository: canasher/yixi-spec[ \t]*\n +ref: ([0-9a-f]{40})[ \t]*$", text, re.M)
+    if pins != [sha] or len(re.findall(r"^ +ref:", text, re.M)) != 1:
+        raise ValueError(f"{repo.name} 的规范引用缺失、重复或与检出提交不一致")
+    return f"{repo.name} 规范引用 {sha}"
+
+
 def main() -> int:
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False)
     parser.add_argument("--only", choices=("spec", "web", "saas"), action="append",
                         help="spec 只查规范内部一致性，web 或 saas 分别核对规范与指定源码仓")
     parser.add_argument("--web", type=Path, default=ROOT.parent / "yixi-web")
+    parser.add_argument("--web-profile", choices=("formal", "demo"), action="append",
+                        help="正式前端指定 formal，默认按演示分支检查。不得根据文件缺失自动降级")
     parser.add_argument("--saas", type=Path, default=ROOT.parent / "yixi-saas")
+    parser.add_argument("--check-pins", action="store_true", help="核代码仓工作流的规范引用与实际检出版本")
     args = parser.parse_args()
     if args.only and len(args.only) > 1:
         parser.error("--only 只能指定一次。核对三仓时省略该参数")
     scope = args.only[0] if args.only else None
+    if args.web_profile and (len(args.web_profile) != 1 or scope not in (None, "web")):
+        parser.error("--web-profile 仅在检查前端时允许指定一次")
+    profile = args.web_profile[0] if args.web_profile else "demo"
+    if args.check_pins and scope == "spec":
+        parser.error("--check-pins 需要至少一个代码仓")
     failed = False
     items = []
     if scope == "spec":
         items.append((check_spec, ()))
     if scope in (None, "web"):
-        items.extend(((check_engineering, ("web", args.web)), (check_menu, (args.web,))))
+        if args.check_pins:
+            items.append((check_pin, (args.web,)))
+        menu_check = check_formal_menu if profile == "formal" else check_menu
+        items.extend(((check_engineering, ("web", args.web, profile)), (menu_check, (args.web,))))
     if scope in (None, "saas"):
+        if args.check_pins:
+            items.append((check_pin, (args.saas,)))
         items.extend(((check_engineering, ("saas", args.saas)),
                       (check_versions, (args.saas,)), (check_open, (args.saas,))))
     for check, paths in items:
         try:
             print("一致", check(*paths))
-        except (OSError, ValueError, ET.ParseError) as error:
+        except (OSError, ValueError, ET.ParseError, subprocess.CalledProcessError) as error:
             print("需复核", error, file=sys.stderr)
             failed = True
     return int(failed)
