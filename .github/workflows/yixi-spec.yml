@@ -31,6 +31,7 @@ jobs:
           python3 -I -B 校验/检查文档.py
           python3 -I -B 校验/核对实现.py --only spec
           python3 -I -B 校验/核对实现测试.py
+          python3 -I -B 校验/检查首批验收.py --self-test
       - name: 校验执行记录模板并运行正反例
         run: |
           python3 -I -B 校验/检查执行记录.py 大模型研发流程/模板/任务执行记录.json
